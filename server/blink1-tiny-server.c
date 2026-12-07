@@ -34,6 +34,10 @@
 #include "mongoose.h"  // HTTP server
 #include "parson.h"    // JSON build and parse
 
+#ifdef _WIN32
+#undef snprintf  // Mongoose makes it _snprintf, which may not NUL-terminate
+#endif
+
 #include "blink1-lib.h"
 #include "blink1-lib-patterns.h"
 
@@ -208,7 +212,7 @@ void cache_flush(int idle_threshold_millis)
     int64_t deadline = mg_millis() - idle_threshold_millis;
     int count = blink1_getCachedCount();
     for( int i=0; i< count; i++ ) {
-        if( cache_infos[i].dev && cache_infos[i].atime < deadline ) {
+        if( cache_infos[i].dev && cache_infos[i].atime <= deadline ) {
             // printf("DEBUG cache_flush: id=%d handle=%p atime=%lld\n", i, cache_infos[i].dev, cache_infos[i].atime);
             blink1_close(cache_infos[i].dev);
             cache_infos[i].dev = NULL;
