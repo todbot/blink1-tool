@@ -86,10 +86,10 @@ curl "http://localhost:8934/blink1/pattern/stop"
 
 | Endpoint | Description |
 |---|---|
-| `/blink1/` | Status page, returns current color |
+| `/blink1/` | Same as `/blink1/id`, also returns current color |
 | `/blink1/id` | List connected blink(1) serial numbers |
 | `/blink1/on` | Full bright white |
-| `/blink1/off` | Turn off (black) |
+| `/blink1/off` | Turn off (black). This, `on`, and colors stop patterns on all blink(1)s |
 | `/blink1/red` | Solid red |
 | `/blink1/green` | Solid green |
 | `/blink1/blue` | Solid blue |
@@ -102,7 +102,7 @@ curl "http://localhost:8934/blink1/pattern/stop"
 | `/blink1/random` | Set a random color |
 | `/blink1/patterns` | List all available named patterns |
 | `/blink1/pattern/play` | Play a pattern by `pname` or inline `pattern` arg |
-| `/blink1/pattern/stop` | Stop any playing pattern |
+| `/blink1/pattern/stop` | Stop any playing pattern on all blink(1)s, or only one with `id` |
 | `/blink1/pattern/add` | Add a named pattern to the in-memory list |
 | `/blink1/pattern/del` | Delete a named pattern from the in-memory list |
 | `/blink1/pattern/dump` | Return full pattern list as a JSON object |
@@ -116,15 +116,15 @@ Not all endpoints support all arguments.
 
 | Argument | Description |
 |---|---|
-| `rgb` | Hex RGB color, e.g. `rgb=FF9900` or `rgb=%23FF9900` |
-| `time` | Fade/blink time in seconds, e.g. `time=0.5` |
+| `rgb` | Hex RGB color or color name, e.g. `rgb=FF9900`, `rgb=%23FF9900`, or `rgb=orange` |
+| `time` | Fade/blink time in seconds, up to 65.5, e.g. `time=0.5` |
 | `millis` | Fade/blink time in milliseconds, e.g. `millis=500` |
 | `bright` | Brightness 1–255, 0=full, e.g. `bright=127` for half |
 | `ledn` | Which LED: 0=all, 1=top, 2=bottom, e.g. `ledn=1` |
-| `count` | Number of times to blink/repeat, e.g. `count=3` |
+| `count` | Number of times to blink/repeat, up to 255, e.g. `count=3` |
 | `id` | Which blink(1) to address (index or serial number) |
 | `pattern` | Inline color pattern string (see below) |
-| `pname` | Named pattern from the pattern list |
+| `pname` or `name` | Named pattern from the pattern list, or its id |
 
 
 ## Color patterns
@@ -167,7 +167,9 @@ The file is automatically saved on server exit, so patterns added via
 
 ## API differences from Blink1Control2
 
-- **No WebSocket support** — Blink1Control2 supports a WebSocket API; blink1-tiny-server is HTTP only
+These are the main ones. For the rest, see
+[README-tiny-server-api-differences.md](../docs/README-tiny-server-api-differences.md).
+
 - **Pattern playback is in blink(1) hardware** — patterns are written to the blink(1)'s internal RAM buffer and played there, rather than being software-driven by the server. This means playback continues even if the server is stopped, but the pattern length is limited to the blink(1)'s buffer size (16 lines)
 - **`/blink1/blinkserver` blocks** — unlike Blink1Control2 which plays asynchronously, this endpoint sleeps on the server for the duration of the blink sequence
 - **Pattern persistence via file** — use `--patternsjson` to persist patterns; there is no `/blink1/pattern/save` endpoint

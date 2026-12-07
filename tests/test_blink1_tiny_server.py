@@ -96,6 +96,12 @@ def assert_none_matches(items, forbidden_pairs):
             raise AssertionError(f"Found an entry that should NOT exist: {forbidden_pairs}")
 
 
+def assert_playing(js):
+    status = js.get("status", "")
+    if not status.startswith("pattern play: playing "):
+        raise AssertionError(f"Pattern not playing, status was '{status}'")
+
+
 #
 # --- Test definitions --------------------------------------------------------
 #
@@ -133,7 +139,7 @@ def test_patterns_contains_policecar():
 @test
 def test_pattern_play():
     js = http_get_json("/blink1/pattern/play?pname=red+flash&count=3")
-    assert_json_field(js, ["status"], "blink1 pattern play")
+    assert_json_field(js, ["status"], "pattern play: playing red flash")
     assert_json_field(js, ["pname"], "red flash")
     assert_json_field(js, ["count"], 3)
     assert_json_field(js, ["pattern"], "9,#ff0000,0.50,0,#000000,0.50,0")
@@ -141,9 +147,11 @@ def test_pattern_play():
 @test
 def test_add_pattern():
     js = http_get_json("/blink1/pattern/add?pname=todtest&pattern=3,%23FF00FF,0.5,0,%23000000,0.5,0")
-    assert_json_field(js, ["status"], "blink1 pattern add")
+    assert_json_field(js, ["status"], "pattern add: pattern 'todtest' added")
     assert_json_field(js, ["pname"], "todtest")
-    assert_json_field(js, ["pattern"], "3,#FF00FF,0.5,0,#000000,0.5,0")
+    assert_json_field(js, ["pattern"], {"name": "todtest", "id": "todtest",
+                                        "pattern": "3,#FF00FF,0.5,0,#000000,0.5,0",
+                                        "repeats": 3, "playing": False})
     #if js["pname"] != "todtest":
     #    raise AssertionError("Field 'pname' incorrect in JSON")
 
@@ -158,7 +166,7 @@ def test_patterns_contain_test():
 @test
 def test_patterns_del():
     js = http_get_json("/blink1/pattern/del?pname=todtest")
-    assert_json_field(js, ["status"], "blink1 pattern del")
+    assert_json_field(js, ["status"], "pattern 'todtest' deleted")
     assert_json_field(js, ["pname"], "todtest")
     # fetch pattern list again and look for deleted entry
     js = http_get_json("/blink1/patterns")
@@ -181,29 +189,26 @@ def test_fadeToRGB_rgb_echoed():
 def test_lastColor_tracks_red():
     http_get_json("/blink1/red")
     js = http_get_json("/blink1/lastColor")
-    assert_json_field(js, ["status"], "blink1 lastColor")
+    assert_json_field(js, ["status"], "success")
     assert_json_field(js, ["lastColor"], "#ff0000")
 
 @test
 def test_pattern_play_unknown_pname():
     js = http_get_json("/blink1/pattern/play?pname=doesnotexist")
-    status = js.get("status", "")
-    if "error" not in status:
-        raise AssertionError(f"Expected error in status for unknown pname, got '{status}'")
+    assert_json_field(js, ["status"], "pattern play: no pattern with that name")
 
 @test
 def test_pattern_add_missing_pattern_arg():
     js = http_get_json("/blink1/pattern/add?pname=onlyname")
-    status = js.get("status", "")
-    if "error" not in status:
-        raise AssertionError(f"Expected error in status when pattern arg missing, got '{status}'")
+    assert_json_field(js, ["status"], "pattern add: no pattern added")
+    assert_json_field(js, ["pattern"], "")
+    js = http_get_json("/blink1/pattern/add")
+    assert_json_field(js, ["status"], "must specify 'name' and 'pattern' string")
 
 @test
 def test_pattern_del_missing_pname():
     js = http_get_json("/blink1/pattern/del")
-    status = js.get("status", "")
-    if "error" not in status:
-        raise AssertionError(f"Expected error in status when pname arg missing, got '{status}'")
+    assert_json_field(js, ["status"], "must specify 'name' or 'id'")
 
 @test
 def test_unknown_endpoint_404():
@@ -227,7 +232,7 @@ def test_fadeToRGB_rgb_off():
 @test
 def test_pattern_play_inline_pattern():
     js = http_get_json("/blink1/pattern/play?pattern=3,%23ff00ff,0.5,0,%23000000,0.5,0")
-    assert_json_field(js, ["status"], "blink1 pattern play")
+    assert_json_field(js, ["status"], "pattern play: playing 3,#ff00ff,0.5,0,#000000,0.5,0")
     assert_json_field(js, ["pattern"], "3,#ff00ff,0.50,0,#000000,0.50,0")
 
 @test
@@ -245,7 +250,7 @@ def test_patterns_count_stable_after_add_del():
 def test_pattern_play_overlong_no_crash():
     patt = "1" + ",%230,0,0" * 140
     js = http_get_json("/blink1/pattern/play?pattern=" + patt)
-    assert_json_field(js, ["status"], "blink1 pattern play")
+    assert_playing(js)
     if len(js["pattern"].split(",")) != 1 + 3*32:
         raise AssertionError("Overlong pattern not capped at 32 lines")
     code, _ = http_get("/blink1/id")
@@ -309,7 +314,7 @@ def test_pattern_play_normalizes():
     # uppercase hex, no '#', integer times, and spaces all normalize
     patt = urllib.parse.quote("2, #FF0000, 1, 1, 00FF00 ,0.25,2")
     js = http_get_json("/blink1/pattern/play?pattern=" + patt)
-    assert_json_field(js, ["status"], "blink1 pattern play")
+    assert_playing(js)
     assert_json_field(js, ["pattern"], "2,#ff0000,1.00,1,#00ff00,0.25,2")
 
 @test
@@ -321,7 +326,7 @@ def test_pattern_play_channel_order():
 def test_pattern_play_max_lines():
     patt = "1" + "".join(f",%23{i:02x}0000,0.1,0" for i in range(32))
     js = http_get_json("/blink1/pattern/play?pattern=" + patt)
-    assert_json_field(js, ["status"], "blink1 pattern play")
+    assert_playing(js)
     lines = js["pattern"].split(",")[1:]
     if len(lines) != 3*32:
         raise AssertionError(f"Expected 32 lines, got {len(lines)//3}")
@@ -332,7 +337,7 @@ def test_pattern_play_max_lines():
 def test_pattern_add_then_play_by_pname():
     http_get_json("/blink1/pattern/add?pname=colortest&pattern=4,%23ABCDEF,0.5,1")
     js = http_get_json("/blink1/pattern/play?pname=colortest")
-    assert_json_field(js, ["status"], "blink1 pattern play")
+    assert_playing(js)
     assert_json_field(js, ["pattern"], "4,#abcdef,0.50,1")
     http_get_json("/blink1/pattern/del?pname=colortest")
 
@@ -341,14 +346,148 @@ def test_builtin_patterns_all_play():
     js = http_get_json("/blink1/patterns")
     for p in js["patterns"]:
         pjs = http_get_json("/blink1/pattern/play?pname=" + urllib.parse.quote(p["name"]))
-        if pjs.get("status") != "blink1 pattern play":
-            raise AssertionError(f"pattern '{p['name']}' failed: {pjs.get('status')}")
+        assert_playing(pjs)
 
 @test
 def test_lastColor_tracks_off():
     http_get_json("/blink1/off")
     js = http_get_json("/blink1/lastColor")
     assert_json_field(js, ["lastColor"], "#000000")
+
+@test
+def test_percent_in_args_no_crash():
+    for pname in ["%s", "%s%s%s%s", "%M", "50%"]:
+        arg = urllib.parse.quote(pname)
+        js = http_get_json("/blink1/pattern/add?pname=" + arg + "&pattern=1,%23ff0000,0.5,0")
+        assert_json_field(js, ["pname"], pname)
+        http_get_json("/blink1/patterns")
+        http_get_json("/blink1/pattern/del?pname=" + arg)
+
+@test
+def test_status_matches_blink1control():
+    for path, status in [("/blink1", "blink1 id"),
+                         ("/blink1/", "blink1 id"),
+                         ("/blink1/enumerate", "blink1 enumerate"),
+                         ("/blink1/patterns", "pattern results")]:
+        js = http_get_json(path)
+        assert_json_field(js, ["status"], status)
+    # these also have an error if no blink(1)
+    for path, status in [("/blink1/red", "blink1 red"), ("/blink1/off", "blink1 off")]:
+        js = http_get_json(path)
+        if js["status"] not in (status, status + ": error: no blink1 found"):
+            raise AssertionError(f"Bad status for {path}: '{js['status']}'")
+
+@test
+def test_blink1_same_as_id():
+    js = http_get_json("/blink1")
+    js_id = http_get_json("/blink1/id")
+    assert_json_field(js, ["blink1_serialnums"], js_id["blink1_serialnums"])
+    for serial in js["blink1_serialnums"]:
+        if serial != serial.upper():
+            raise AssertionError(f"Serial number '{serial}' not uppercase")
+
+@test
+def test_fadeToRGB_response_fields():
+    js = http_get_json("/blink1/fadeToRGB?rgb=%23FF00FF&time=2.7&ledn=1")
+    for key, val in {"lastColor": "#ff00ff", "lastTime": 2.7, "lastMillis": 2700,
+                     "lastLedn": 1, "cmd": "fadeToRGB"}.items():
+        assert_json_field(js, [key], val)
+    js = http_get_json("/blink1/lastColor?ledn=1")
+    for key, val in {"lastColor": "#ff00ff", "lastLedn": 1, "cmd": "lastColor"}.items():
+        assert_json_field(js, [key], val)
+    for j in (js, http_get_json("/blink1/fadeToRGB?rgb=ff0000")):
+        if not isinstance(j.get("blink1_serialnums"), list):
+            raise AssertionError("Missing 'blink1_serialnums' in JSON")
+
+@test
+def test_lastColor_per_led():
+    http_get_json("/blink1/fadeToRGB?rgb=112233&ledn=1")
+    http_get_json("/blink1/fadeToRGB?rgb=445566&ledn=2")
+    for ledn, color in [(0, "#112233"), (1, "#112233"), (2, "#445566")]:
+        js = http_get_json(f"/blink1/lastColor?ledn={ledn}")
+        assert_json_field(js, ["lastColor"], color)
+
+@test
+def test_random_rgb_is_lastColor():
+    colors = set()
+    for i in range(3):
+        js = http_get_json("/blink1/random?millis=20")
+        colors.add(js["rgb"])
+        assert_json_field(http_get_json("/blink1/lastColor"), ["lastColor"], js["rgb"])
+    if len(colors) == 1:
+        raise AssertionError(f"Random color always {colors}")
+
+@test
+def test_fadeToRGB_names_and_short_hex():
+    for arg, rgb in [("orange", "#ffa500"), ("RED", "#ff0000"), ("rebeccapurple", "#663399"),
+                     ("%23f0f", "#ff00ff"), ("f0f", "#ff00ff"), ("200", "#220000")]:
+        js = http_get_json("/blink1/fadeToRGB?rgb=" + arg)
+        assert_json_field(js, ["lastColor"], rgb)
+
+@test
+def test_fadeToRGB_bad_color_ignored():
+    http_get_json("/blink1/fadeToRGB?rgb=123456")
+    for arg in ["garbage", "%23ff00f", "%23gg0000", "zzzzzz", "rgb(1,2,3)", ""]:
+        js = http_get_json("/blink1/fadeToRGB?rgb=" + urllib.parse.quote(arg, safe="%"))
+        if not js["status"].startswith("bad hex color specified"):
+            raise AssertionError(f"Bad color '{arg}' got status '{js['status']}'")
+        assert_json_field(http_get_json("/blink1/lastColor"), ["lastColor"], "#123456")
+    js = http_get_json("/blink1/fadeToRGB")
+    if not js["status"].startswith("bad hex color specified"):
+        raise AssertionError(f"Missing color got status '{js['status']}'")
+
+@test
+def test_patterns_fields_and_order():
+    for name in ["One", "Two Words", "three"]:
+        http_get_json("/blink1/pattern/add?pattern=5,%23ff0000,0.5,0&pname=" + urllib.parse.quote(name))
+    http_get_json("/blink1/pattern/del?pname=One")
+    http_get_json("/blink1/pattern/add?pattern=5,%23ff0000,0.5,0&pname=four")
+    js = http_get_json("/blink1/patterns")
+    names = [p["name"] for p in js["patterns"]]
+    if names[:4] != ["four", "three", "Two Words", "red flash"]:
+        raise AssertionError(f"Wrong pattern order: {names[:4]}")
+    assert_json_field(js, ["patterns", 2], {"name": "Two Words", "id": "twowords", "repeats": 5,
+                                            "pattern": "5,#ff0000,0.5,0", "playing": False})
+    assert_json_field(js, ["patterns", 3], {"name": "red flash", "id": "redflash", "repeats": 9,
+                                            "pattern": "9,#ff0000,0.5,0,#000000,0.5,0",
+                                            "playing": False, "locked": True})
+    for name in ["Two Words", "three", "four"]:
+        http_get_json("/blink1/pattern/del?pname=" + urllib.parse.quote(name))
+
+@test
+def test_pattern_name_arg_and_id():
+    js = http_get_json("/blink1/pattern/add?name=By+Name&pattern=1,%23ff0000,0.1,0")
+    assert_json_field(js, ["pattern", "name"], "By Name")
+    for arg in ["name=By+Name", "pname=By+Name", "pname=byname", "name=byname"]:
+        assert_playing(http_get_json("/blink1/pattern/play?" + arg))
+    js = http_get_json("/blink1/pattern/del?name=byname")
+    assert_json_field(js, ["status"], "pattern 'byname' deleted")
+    js = http_get_json("/blink1/pattern/del?name=byname")
+    assert_json_field(js, ["status"], "pattern del: no pattern deleted")
+
+@test
+def test_big_numbers_capped():
+    js = http_get_json("/blink1/blink?count=300&time=0.01")
+    assert_json_field(js, ["count"], 255)
+    js = http_get_json("/blink1/fadeToRGB?rgb=ff0000&time=120")
+    assert_json_field(js, ["lastMillis"], 65535)
+    js = http_get_json("/blink1/fadeToRGB?rgb=ff0000&time=-1")
+    assert_json_field(js, ["lastMillis"], 200)
+    js = http_get_json("/blink1/pattern/play?pattern=1,%23ff0000,120,0")
+    assert_json_field(js, ["pattern"], "1,#ff0000,65.54,0")  # 65.535, rounded
+
+@test
+def test_cors():
+    for method in ["GET", "OPTIONS"]:
+        req = urllib.request.Request(BASE_URL + "/blink1/id", method=method)
+        with urllib.request.urlopen(req) as resp:
+            if resp.headers.get("Access-Control-Allow-Origin") != "*":
+                raise AssertionError(f"No CORS header for {method}")
+    # preflight shouldn't do anything
+    http_get_json("/blink1/red")
+    req = urllib.request.Request(BASE_URL + "/blink1/blue", method="OPTIONS")
+    urllib.request.urlopen(req).close()
+    assert_json_field(http_get_json("/blink1/lastColor"), ["lastColor"], "#ff0000")
 
 #
 # --- Main runner -------------------------------------------------------------

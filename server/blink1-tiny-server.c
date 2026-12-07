@@ -20,6 +20,7 @@
  *
  */
 
+#include <ctype.h>     // for toupper(), isalnum()
 #include <getopt.h>    // for getopt_long_only()
 #include <signal.h>
 #include <stdbool.h>
@@ -57,10 +58,23 @@ typedef struct cache_info_ {
 } cache_info;
 
 static int64_t idle_atime = 1000  /* milliseconds */;
+static const uint16_t default_fade_millis = 200;
 static const uint32_t blocking_millis_max = 10000; // server is single-threaded
 static cache_info cache_infos[cache_max];
 
-static rgb_t last_rgb = {0,0,0};
+// what was last sent to each blink(1)
+typedef struct dev_state_ {
+    char serial[serialstrmax];
+    rgb_t rgb[2];     // top & bottom LEDs
+    bool pattern;     // last sent a pattern, so must ask blink(1) its color
+    char pname[100];  // name of that pattern, if any
+} dev_state;
+
+static dev_state dev_states[cache_max+1];  // first one is for no blink(1)
+
+static const char* cors_headers =
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Headers: Origin, X-Requested-With, Content-Type, Accept\r\n";
 
 static char patterns_json_fname[120]; // file of color patterns, like "patterns-example.json"
 
@@ -73,7 +87,7 @@ typedef struct _url_info {
 
 static const url_info supported_urls[]
 = {
-    {"/blink1/",              "Simple status page"},
+    {"/blink1/",              "Same as /blink1/id"},
     {"/blink1/id",            "Get blink1 serial number, list all found blink1 serials"},
     {"/blink1/on",            "Turn blink(1) full bright white"},
     {"/blink1/off",           "Turn blink(1) dark"},
@@ -150,6 +164,10 @@ blink1_device* cache_getDeviceById(uint32_t id)
     if( i>=0 ) {
         dev = cache_infos[i].dev;
     }
+    else {  // serial number we've not seen yet
+        cache_flush(0);
+        blink1_enumerate();
+    }
     // printf("cache_getDeviceById: %p from %d at %d\n", dev, id, i);
     if( !dev ) {
         dev = blink1_openById(id);
@@ -207,30 +225,207 @@ static void clamp_blocking(uint16_t* millis, uint8_t* count)
     }
 }
 
-void blink1_do_color(rgb_t rgb, uint32_t millis, uint32_t id,
+// convert to number that fits, instead of wrapping around
+static uint16_t clamp_num(double num, uint16_t max)
+{
+    if( !(num > 0) ) { return 0; }  // also catches NaN
+    return (num > max) ? max : num;
+}
+
+static dev_state* get_dev_state(blink1_device* dev)
+{
+    const char* serial = dev ? blink1_getSerialForDev(dev) : NULL;
+    if( !serial ) { return &dev_states[0]; }
+    for( int i=1; i<cache_max+1; i++ ) {
+        dev_state* st = &dev_states[i];
+        if( st->serial[0] == 0 ) {
+            snprintf(st->serial, sizeof(st->serial), "%s", serial);
+        }
+        if( strcmp(st->serial, serial) == 0 ) { return st; }
+    }
+    return &dev_states[0];
+}
+
+static uint8_t undo_degamma(uint8_t val)
+{
+    int n = 0;
+    while( n < 255 && blink1_degamma(n) < val ) { n++; }
+    return n;
+}
+
+// patterns play on the blink(1), so only it knows what color it is
+static void update_pattern_color(blink1_device* dev)
+{
+    dev_state* st = get_dev_state(dev);
+    if( !dev || !st->pattern ) { return; }
+    for( int i=0; i<2; i++ ) {
+        uint16_t msecs;
+        rgb_t c;
+        if( blink1_readRGB(dev, &msecs, &c.r, &c.g, &c.b, i+1) != -1 ) {
+            st->rgb[i].r = undo_degamma(c.r);
+            st->rgb[i].g = undo_degamma(c.g);
+            st->rgb[i].b = undo_degamma(c.b);
+        }
+    }
+}
+
+static void set_last_color(blink1_device* dev, rgb_t rgb, uint8_t ledn)
+{
+    update_pattern_color(dev);  // in case only one LED is changing
+    dev_state* st = get_dev_state(dev);
+    if( ledn==0 || ledn==1 ) { st->rgb[0] = rgb; }
+    if( ledn==0 || ledn==2 ) { st->rgb[1] = rgb; }
+    st->pattern = false;
+}
+
+static void set_last_pattern(blink1_device* dev, const char* pname)
+{
+    dev_state* st = get_dev_state(dev);
+    st->pattern = true;
+    snprintf(st->pname, sizeof(st->pname), "%s", pname);
+}
+
+static bool stop_pattern(uint32_t id)
+{
+    blink1_device* dev = cache_getDeviceById(id);
+    if( !dev ) { return false; }
+    blink1_playloop(dev, 0 /*play/pause*/, 0/*startpos*/, 0/*endpos*/, 0/*count*/);
+    cache_return(dev);
+    return true;
+}
+
+// returns true if any blink(1)s
+static bool stop_all_patterns(void)
+{
+    bool found = false;
+    cache_flush(0);
+    int count = blink1_enumerate();
+    for( int i=0; i<count; i++ ) {
+        if( stop_pattern(i) ) { found = true; }
+    }
+    return found;
+}
+
+// returns 0 on success, otherwise adds error to status
+int blink1_do_color(rgb_t rgb, uint32_t millis, uint32_t id,
                     uint8_t ledn, uint8_t bright, char* status)
 {
-    last_rgb.r = rgb.r; 
-    last_rgb.g = rgb.g; 
-    last_rgb.b = rgb.b;
-    
     blink1_device* dev = cache_getDeviceById(id);
+    set_last_color(dev, rgb, ledn);
     if( !dev ) {
         sprintf(status+strlen(status), ": error: no blink1 found");
-        return;
+        return -1;
     }
     
     blink1_adjustBrightness( bright, &rgb.r, &rgb.g, &rgb.b);
-    if( millis==0 ) { millis = 200; }
+    if( millis==0 ) { millis = default_fade_millis; }
     int rc = blink1_fadeToRGBN( dev, millis, rgb.r,rgb.g,rgb.b, ledn );
     if( rc == -1 ) {
         fprintf(stderr, "error, couldn't fadeToRGB on blink1\n");
         sprintf(status+strlen(status), ": error, couldn't fadeToRGB on blink1");
     }
-    else {
-        sprintf(status, "blink1 set color #%02x%02x%02x", rgb.r,rgb.g,rgb.b);
-    }
     cache_return(dev);
+    return (rc == -1) ? -1 : 0;
+}
+
+static void json_add_serialnums(JSON_Object* obj)
+{
+    if( blink1_getCachedCount() == 0 ) { blink1_enumerate(); }
+    JSON_Value* arr_val = json_value_init_array();
+    for( int i=0; i < blink1_getCachedCount(); i++ ) {
+        char serial[serialstrmax];
+        snprintf(serial, sizeof(serial), "%s", blink1_getCachedSerial(i));
+        for( char* p = serial; *p; p++ ) { *p = toupper((unsigned char)*p); }
+        json_array_append_string(json_array(arr_val), serial);
+    }
+    json_object_set_value(obj, "blink1_serialnums", arr_val);
+}
+
+// make pattern id from its name, e.g. "red flash" -> "redflash"
+static void make_pattern_id(const char* name, char* id, size_t len)
+{
+    size_t n = 0;
+    for( ; *name && n < len-1; name++ ) {
+        unsigned char ch = *name;
+        if( isalnum(ch) || ch == '_' ) { id[n++] = tolower(ch); }
+    }
+    id[n] = 0;
+    if( n == 0 ) { snprintf(id, len, "pattern"); }
+}
+
+// find pattern by its name or id, returns its name or NULL
+static const char* find_pattern(const char* name)
+{
+    size_t count = json_object_get_count(json_patterns_obj);
+    for( size_t i=0; i<count; i++ ) {
+        const char* key = json_object_get_name(json_patterns_obj, i);
+        if( strcmp(key, name) == 0 ) { return key; }
+    }
+    for( size_t i=0; i<count; i++ ) {
+        const char* key = json_object_get_name(json_patterns_obj, i);
+        char id[100];
+        make_pattern_id(key, id, sizeof(id));
+        if( strcmp(id, name) == 0 ) { return key; }
+    }
+    return NULL;
+}
+
+static bool is_pattern_builtin(const char* name)
+{
+    const char* pattstr = json_object_get_string(json_patterns_obj, name);
+    const char* builtin = blink1_pattern_find(name);
+    return pattstr && builtin && strcmp(pattstr, builtin) == 0;
+}
+
+static bool is_pattern_playing(const char* name)
+{
+    for( int i=1; i<cache_max+1 && dev_states[i].serial[0]; i++ ) {
+        dev_state* st = &dev_states[i];
+        if( !st->pattern || strcmp(st->pname, name) != 0 ) { continue; }
+        blink1_device* dev = cache_getDeviceById(strtoul(st->serial, NULL, 16));
+        if( dev ) {
+            uint8_t playing=0, start, end, count, pos;
+            blink1_readPlayState(dev, &playing, &start, &end, &count, &pos);
+            cache_return(dev);
+            if( playing ) { return true; }
+        }
+    }
+    return false;
+}
+
+static JSON_Value* pattern_to_json(const char* name)
+{
+    const char* pattstr = json_object_get_string(json_patterns_obj, name);
+    char id[100];
+    make_pattern_id(name, id, sizeof(id));
+    JSON_Value* val = json_value_init_object();
+    JSON_Object* obj = json_object(val);
+    json_object_set_string(obj, "name", name);
+    json_object_set_string(obj, "id", id);
+    json_object_set_string(obj, "pattern", pattstr);
+    json_object_set_number(obj, "repeats", pattstr ? atoi(pattstr) : 0);
+    json_object_set_boolean(obj, "playing", is_pattern_playing(name));
+    if( is_pattern_builtin(name) ) {
+        json_object_set_boolean(obj, "locked", true);
+    }
+    return val;
+}
+
+// like json_object_remove(), but keeps patterns in order
+static void delete_pattern(const char* name)
+{
+    JSON_Value* new_val = json_value_init_object();
+    size_t count = json_object_get_count(json_patterns_obj);
+    for( size_t i=0; i<count; i++ ) {
+        const char* key = json_object_get_name(json_patterns_obj, i);
+        if( strcmp(key, name) != 0 ) {
+            json_object_set_value(json_object(new_val), key,
+                json_value_deep_copy(json_object_get_value_at(json_patterns_obj, i)));
+        }
+    }
+    json_value_free(json_patterns_obj_val);  // also frees 'name', if from find_pattern()
+    json_patterns_obj_val = new_val;
+    json_patterns_obj = json_object(new_val);
 }
 
 
@@ -255,6 +450,11 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
 
     struct mg_http_message *hm = (struct mg_http_message *) ev_data;
 
+    if( mg_vcmp(&hm->method, "OPTIONS") == 0 ) {  // CORS preflight
+        mg_http_reply(c, 200, cors_headers, "");
+        return;
+    }
+
     uint32_t id=0;
     uint8_t ledn=0, bright=0;
     char status[1000] = "";
@@ -262,6 +462,9 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
     char tmpstr[1000] = "";
     char pattstr[1000] = "";
     char pnamestr[1000] = "";
+    char rgbstr[100] = "";
+    bool rgb_ok = false;
+    bool id_given = false;
 
     uint16_t millis = 0;
     rgb_t rgb = {0,0,0}; // for parsecolor
@@ -278,22 +481,26 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
 
     // handle parsing all possible query args
     if( mg_http_get_var(querystr, "millis", tmpstr, sizeof(tmpstr)) > 0 ) {
-        millis = strtod(tmpstr,NULL);
+        millis = clamp_num(strtod(tmpstr,NULL), UINT16_MAX);
         json_object_set_number(json_root_obj, "millis", millis);
     }
     if( mg_http_get_var(querystr, "time", tmpstr, sizeof(tmpstr)) > 0 ) {
-        millis = 1000 * strtod(tmpstr,NULL) + 0.5;
+        millis = clamp_num(1000 * strtod(tmpstr,NULL) + 0.5, UINT16_MAX);
         json_object_set_number(json_root_obj, "millis", millis);
     }
     if( mg_http_get_var(querystr, "rgb", tmpstr, sizeof(tmpstr)) > 0 ) {
-        parsecolor( &rgb, tmpstr);
-        json_object_set_string(json_root_obj, "rgb", tmpstr);
+        // "200" is a short hex color here, but decimal to parsecolor()
+        bool short_hex = strlen(tmpstr)==3 && strspn(tmpstr, "0123456789abcdefABCDEF")==3;
+        snprintf(rgbstr, sizeof(rgbstr), "%s%s", short_hex ? "#":"", tmpstr);
+        rgb_ok = parsecolor( &rgb, rgbstr) == 0;
+        if( !rgb_ok ) { rgb = (rgb_t){0,0,0}; }
     }
     if( mg_http_get_var(querystr, "count", tmpstr, sizeof(tmpstr)) > 0 ) {
-        count = strtod(tmpstr,NULL);
+        count = clamp_num(strtod(tmpstr,NULL), UINT8_MAX);
         json_object_set_number(json_root_obj, "count", count);
     }
     if( mg_http_get_var(querystr, "id", tmpstr, sizeof(tmpstr)) > 0 ) {
+        id_given = true;
         char* pch;
         pch = strtok(tmpstr, " ,");
         if( pch != NULL ) {
@@ -302,6 +509,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         }
     }
     if( mg_http_get_var(querystr, "blink1_id", tmpstr, sizeof(tmpstr)) > 0 ) {
+        id_given = true;
         char* pch;
         pch = strtok(tmpstr, " ,");
         if( pch != NULL ) {
@@ -310,42 +518,65 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         }
     }
     if( mg_http_get_var(querystr, "ledn", tmpstr, sizeof(tmpstr)) > 0 ) {
-        ledn = strtod(tmpstr,NULL);
+        ledn = clamp_num(strtod(tmpstr,NULL), UINT8_MAX);
         json_object_set_number(json_root_obj, "ledn", ledn);
     }
     if( mg_http_get_var(querystr, "bright", tmpstr, sizeof(tmpstr)) > 0 ) {
-        bright = strtod(tmpstr,NULL);
+        bright = clamp_num(strtod(tmpstr,NULL), UINT8_MAX);
         json_object_set_number(json_root_obj, "bright", bright);
     }
     if( mg_http_get_var(querystr, "pattern", tmpstr, sizeof(tmpstr)) > 0 ) {
         strcpy(pattstr, tmpstr);
         json_object_set_string(json_root_obj, "pattern", pattstr);
     }
-    if( mg_http_get_var(querystr, "pname", tmpstr, sizeof(tmpstr)) > 0 ) {
+    if( mg_http_get_var(querystr, "pname", tmpstr, sizeof(tmpstr)) > 0 ||
+        mg_http_get_var(querystr, "name", tmpstr, sizeof(tmpstr)) > 0 ) {
         strcpy(pnamestr, tmpstr);
         json_object_set_string(json_root_obj, "pname", pnamestr);
     }
     
     // handle URI endpoints
     if( mg_vcmp( uri, "/blink1") == 0 ||
-             mg_vcmp( uri, "/blink1/") == 0  ) {
-        sprintf(status, "blink1 status");
-        uint16_t msecs = 0;
-        blink1_device* dev = cache_getDeviceById(id);
-        if( dev ) {
-            int rc = blink1_readRGB(dev, &msecs, &rgb.r,&rgb.g,&rgb.b, 0);
-            if( rc==-1 ) {
-                printf("error on readRGB\n");
+             mg_vcmp( uri, "/blink1/") == 0 ||
+             mg_vcmp( uri, "/blink1/id") == 0 ||
+             mg_vcmp( uri, "/blink1/id/") == 0 ||
+             mg_vcmp( uri, "/blink1/list") == 0 ||
+             mg_vcmp( uri, "/blink1/list/") == 0 ||
+             mg_vcmp( uri, "/blink1/enumerate") == 0 ) {
+        bool is_enumerate = (mg_vcmp(uri, "/blink1/enumerate") == 0);
+        sprintf(status, "blink1 %s", is_enumerate ? "enumerate":"id");
+        cache_flush(0);
+        blink1_enumerate();
+
+        json_add_serialnums(json_root_obj);
+        const char* blink1_serialnum = json_array_get_string(
+            json_object_get_array(json_root_obj, "blink1_serialnums"), 0);
+        if( blink1_serialnum ) {
+            sprintf(tmpstr, "%s00000000", blink1_serialnum);
+            json_object_set_string(json_root_obj, "blink1_id", tmpstr);
+        }
+
+        if( mg_vcmp( uri, "/blink1") == 0 ||
+            mg_vcmp( uri, "/blink1/") == 0 ) {  // these also return current color
+            uint16_t msecs = 0;
+            blink1_device* dev = cache_getDeviceById(id);
+            if( dev ) {
+                int rc = blink1_readRGB(dev, &msecs, &rgb.r,&rgb.g,&rgb.b, 0);
+                if( rc==-1 ) {
+                    printf("error on readRGB\n");
+                }
+                cache_return(dev);
             }
-            cache_return(dev);
         }
     }
     else if( mg_vcmp( uri, "/blink1/lastColor") == 0 ||
              mg_vcmp( uri, "/blink1/lastcolor") == 0 ) {
-        sprintf(status, "blink1 lastColor");
+        sprintf(status, "success");
         
         uint16_t msecs = 0;
         blink1_device* dev = cache_getDeviceById(id);
+        update_pattern_color(dev);
+        rgb_t last_rgb = get_dev_state(dev)->rgb[ (ledn==2) ? 1 : 0 ];
         if( dev ) {
            int rc = blink1_readRGB(dev, &msecs, &rgb.r, &rgb.g, &rgb.b, 0);
            if( rc==-1 ) {
@@ -354,75 +585,76 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
            cache_return(dev);
         }
         
+        json_add_serialnums(json_root_obj);
         sprintf(tmpstr, "#%02x%02x%02x", last_rgb.r, last_rgb.g, last_rgb.b);
         json_object_set_string(json_root_obj, "lastColor", tmpstr);
-    }
-    else if( mg_vcmp( uri, "/blink1/id") == 0 ||
-             mg_vcmp( uri, "/blink1/id/") == 0 ||
-             mg_vcmp( uri, "/blink1/list") == 0 ||
-             mg_vcmp( uri, "/blink1/list/") == 0 ||
-             mg_vcmp( uri, "/blink1/enumerate") == 0 ) {
-        sprintf(status, "blink1 id");
-        cache_flush(0);
-        int c = blink1_enumerate();
-
-        JSON_Value* json_serials_val = json_value_init_array();
-        JSON_Array * json_serials_arr = json_array(json_serials_val);
-        for( int i=0; i< c; i++ ) {
-            sprintf(tmpstr, "%s", blink1_getCachedSerial(i));
-            json_array_append_string(json_serials_arr, tmpstr);
-        }
-        json_object_set_value(json_root_obj, "blink1_serialnums", json_serials_val);
-
-        const char* blink1_serialnum = blink1_getCachedSerial(0);
-        if( blink1_serialnum ) {
-            sprintf(tmpstr, "%s00000000", blink1_serialnum);
-            json_object_set_string(json_root_obj, "blink1_id", tmpstr);
-        }
+        json_object_set_number(json_root_obj, "lastLedn", ledn);
+        json_object_set_string(json_root_obj, "cmd", "lastColor");
     }
     else if( mg_vcmp( uri, "/blink1/off") == 0 ) {
         sprintf(status, "blink1 off");
         rgb.r = 0; rgb.g = 0; rgb.b = 0;
+        stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
     else if( mg_vcmp( uri, "/blink1/on") == 0 ) {
         sprintf(status, "blink1 on");
         rgb.r = 255; rgb.g = 255; rgb.b = 255;
+        stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
     else if( mg_vcmp( uri, "/blink1/red") == 0 ) {
         sprintf(status, "blink1 red");
         rgb.r = 255; rgb.g = 0; rgb.b = 0;
+        stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
     else if( mg_vcmp( uri, "/blink1/green") == 0 ) {
         sprintf(status, "blink1 green");
         rgb.r = 0; rgb.g = 255; rgb.b = 0;
+        stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
     else if( mg_vcmp( uri, "/blink1/blue") == 0 ) {
         sprintf(status, "blink1 blue");
         rgb.r = 0; rgb.g = 0; rgb.b = 255;
+        stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
     else if( mg_vcmp( uri, "/blink1/cyan") == 0 ) {
         sprintf(status, "blink1 cyan");
         rgb.r = 0; rgb.g = 255; rgb.b = 255;
+        stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
     else if( mg_vcmp( uri, "/blink1/yellow") == 0 ) {
         sprintf(status, "blink1 yellow");
         rgb.r = 255; rgb.g = 255; rgb.b = 0;
+        stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
     else if( mg_vcmp( uri, "/blink1/magenta") == 0 ) {
         sprintf(status, "blink1 magenta");
         rgb.r = 255; rgb.g = 0; rgb.b = 255;
+        stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
     else if( mg_vcmp( uri, "/blink1/fadeToRGB") == 0 ) {
         sprintf(status, "blink1 fadeToRGB");
-        blink1_do_color(rgb, millis, id, ledn, bright, status);
+        if( millis==0 ) { millis = default_fade_millis; }
+        if( !rgb_ok ) {
+            snprintf(status, sizeof(status), "bad hex color specified %s", rgbstr);
+        }
+        else if( blink1_do_color(rgb, millis, id, ledn, bright, status) == 0 ) {
+            sprintf(status, "success");
+        }
+        json_add_serialnums(json_root_obj);
+        sprintf(tmpstr, "#%02x%02x%02x", rgb.r, rgb.g, rgb.b);
+        json_object_set_string(json_root_obj, "lastColor", tmpstr);
+        json_object_set_number(json_root_obj, "lastTime", millis/1000.0);
+        json_object_set_number(json_root_obj, "lastMillis", millis);
+        json_object_set_number(json_root_obj, "lastLedn", ledn);
+        json_object_set_string(json_root_obj, "cmd", "fadeToRGB");
     }
     else if( mg_vcmp(uri, "/blink1/blink") == 0 ) {
         sprintf(status, "blink1 blink");
@@ -448,6 +680,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                 blink1_writePatternLine(dev, pat.millis, pat.color.r, pat.color.g, pat.color.b, i);
             }
             blink1_playloop(dev, 1, 0/*startpos*/, pattlen-1/*endpos*/, count/*count*/);
+            set_last_pattern(dev, "");
             cache_return(dev);
         }
         else { sprintf(status+strlen(status), ": no blink1 found"); }
@@ -457,21 +690,23 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
              mg_vcmp(uri, "/blink1/patterns") == 0 ||
              mg_vcmp(uri, "/blink1/pattern/") == 0 ||
              mg_vcmp(uri, "/blink1/patterns/") == 0 ) {       
-        sprintf(status, "blink1 pattern list");
+        sprintf(status, "pattern results");
 
-        // convert JSON_Object pattern dict to a JSON_Array for output
+        // newest first, then built-in ones
         JSON_Value* array_val = json_value_init_array();
         JSON_Array * array = json_value_get_array(array_val);
         size_t n = json_object_get_count(json_patterns_obj);
-        for (size_t i = 0; i < n; i++) {
-            const char *key = json_object_get_name(json_patterns_obj, i);
-            const char *val = json_object_get_string(json_patterns_obj, key);
-            // Create a new object with key/value
-            JSON_Value *elem_val = json_value_init_object();
-            JSON_Object *elem_obj = json_value_get_object(elem_val);
-            json_object_set_string(elem_obj, "name", key);
-            json_object_set_string(elem_obj, "pattern", val);
-            json_array_append_value(array, elem_val);  // Add to array
+        for( size_t i = n; i > 0; i-- ) {
+            const char *name = json_object_get_name(json_patterns_obj, i-1);
+            if( !is_pattern_builtin(name) ) {
+                json_array_append_value(array, pattern_to_json(name));
+            }
+        }
+        for( size_t i = 0; i < n; i++ ) {
+            const char *name = json_object_get_name(json_patterns_obj, i);
+            if( is_pattern_builtin(name) ) {
+                json_array_append_value(array, pattern_to_json(name));
+            }
         }
 
         json_object_set_value(json_root_obj, "patterns", array_val);
@@ -482,24 +717,31 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
     }
     // add a pattern to the server's in-memory pattern list
     else if( mg_vcmp(uri, "/blink1/pattern/add") == 0 ) {
-        sprintf(status, "blink1 pattern add");
         if( pnamestr[0] != 0 && pattstr[0] != 0 ) {
             // add entry to the global patterns list
             json_object_set_string(json_patterns_obj, pnamestr, pattstr);            
             // add the resulting pattern to the JSON response
-            json_object_set_string(json_root_obj, "pattern", pattstr);
+            json_object_set_value(json_root_obj, "pattern", pattern_to_json(pnamestr));
+            snprintf(status, sizeof(status), "pattern add: pattern '%s' added", pnamestr);
         }
         else {
-            sprintf(status, "blink1 pattern add: error must specifiy both 'pname' and 'pattern' query args");
+            json_object_set_string(json_root_obj, "pattern", "");
+            sprintf(status, (pnamestr[0] || pattstr[0]) ? "pattern add: no pattern added" :
+                    "must specify 'name' and 'pattern' string");
         }        
     }
     else if( mg_vcmp(uri, "/blink1/pattern/del") == 0 ) {
-        sprintf(status, "blink1 pattern del");
-        if( pnamestr[0] != 0 ) { 
-            json_object_remove(json_patterns_obj, pnamestr);
+        const char* name = find_pattern(pnamestr);
+        if( pnamestr[0] == 0 ) {
+            sprintf(status, "must specify 'name' or 'id'");
+        }
+        else if( name ) {
+            make_pattern_id(name, tmpstr, sizeof(tmpstr));
+            snprintf(status, sizeof(status), "pattern '%s' deleted", tmpstr);
+            delete_pattern(name);
         }
         else {
-            sprintf(status, "blink1 pattern del: error must specifiy 'pname' query arg");
+            sprintf(status, "pattern del: no pattern deleted");
         }
     }
         
@@ -507,21 +749,18 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
     // note: this behavior is different than Blink1Control, where the
     // app is playing the pattern, leaving the blink(1)'s RAM pattern alone
     else if( mg_vcmp(uri, "/blink1/pattern/play") == 0 ) {
-        sprintf(status, "blink1 pattern play");
-
-        // neither 'pname' or 'pattern' is specified
-        if( pnamestr[0] == 0 && pattstr[0] == 0 ) {
-            sprintf(status, "blink1 pattern play error: 'pname' or 'pattern' query args not specified");
-        }
-        // 'pname' specified
-        else if( pnamestr[0] != 0 ) { 
-            // look up by name with 'pname' query arg
-            const char* pstr = json_object_get_string(json_patterns_obj, pnamestr);
+        const char* name = NULL;
+        // 'pname' specified, so use that instead of 'pattern'
+        if( pnamestr[0] != 0 ) {
+            name = find_pattern(pnamestr);
+            const char* pstr = name ? json_object_get_string(json_patterns_obj, name) : NULL;
             snprintf(pattstr, sizeof(pattstr), "%s", pstr ? pstr : "");
-            // no pattern with that pname
-            if( pattstr[0] == 0 ) { 
-                snprintf(status, sizeof(status), "blink1 pattern play error: no pattern for pname '%s'", pnamestr);
-            }
+        }
+        if( pattstr[0] == 0 ) {
+            sprintf(status, "pattern play: no pattern with that name");
+        }
+        else {
+            snprintf(status, sizeof(status), "pattern play: playing %s", name ? pnamestr : pattstr);
         }
         
         if( pattstr[0] != 0 ) { 
@@ -530,13 +769,13 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
             int repeats = -1;
             int pattlen = parsePattern(pattstr, &repeats, pattern);
             if( pattlen <= 0 ) {
-                snprintf(status, sizeof(status), "blink1 pattern play error: bad pattern");
+                snprintf(status, sizeof(status), "pattern play: error: bad pattern");
                 pattlen = 0;
             }
             char pattstr_verify[1000];   // hack
             // verify we get back the same pattern string we put in
             toPatternString(pattern, pattlen, repeats, pattstr_verify);
-            if( count==0 ) { count = repeats; }
+            if( count==0 ) { count = clamp_num(repeats, UINT8_MAX); }
         
             //msg("pname:%s pattstr:%s pattstr_verify:%s pattlen:%d, repeats:%d\n",
             //    pnamestr, pattstr, pattstr_verify, pattlen, repeats);
@@ -555,19 +794,17 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                 }
                 msg("  playing pattern '%s' %d times on blink1\n",pattstr_verify,count);
                 blink1_playloop(dev, 1 /*play/pause*/, 0 /*startpos*/, pattlen-1 /*endpos*/, count /*count*/);
+                set_last_pattern(dev, name ? name : "");
                 cache_return(dev);
             }
         }
     }
     // since patterns play on the blink1, just stop any pattern playing
     else if( mg_vcmp(uri, "/blink1/pattern/stop") == 0 ) {
-        sprintf(status, "blink1 pattern stop");
-        blink1_device* dev = cache_getDeviceById(id);
-        if( dev ) {
-            blink1_playloop(dev, 0 /*play/pause*/, 0/*startpos*/, 0/*endpos*/, 0/*count*/);
-            cache_return(dev);
-        }
-        else { sprintf(status+strlen(status), ": no blink1 found"); }
+        snprintf(status, sizeof(status), "pattern stop: stopping %s",
+                 pnamestr[0] ? pnamestr : "all patterns");
+        bool found = id_given ? stop_pattern(id) : stop_all_patterns();
+        if( !found ) { sprintf(status, "pattern stop: no blink1 found"); }
     }
     // like "/blink1/blink" but does it on the server
     else if( mg_vcmp( uri, "/blink1/blinkserver") == 0 ) {
@@ -585,6 +822,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                 blink1_sleep( millis/2 ); // fixme
                 blink1_fadeToRGBN( dev, millis/2, 0,0,0, ledn );
                 blink1_sleep( millis/2 ); // fixme
+                set_last_color(dev, (rgb_t){0,0,0}, ledn);
             }
             cache_return(dev);
         }
@@ -613,17 +851,19 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         if( millis==0 ) { millis = 200; }
         clamp_blocking(&millis, &count);
         blink1_device* dev = cache_getDeviceById(id);
-        if( dev ) {
-            for( int i=0; i<count; i++ ) {
-                uint8_t r = rand() % 255;
-                uint8_t g = rand() % 255;
-                uint8_t b = rand() % 255 ;
-                blink1_adjustBrightness( bright, &r, &g, &b);
-                blink1_fadeToRGBN( dev, millis/2, r,g,b, ledn );
+        for( int i=0; i<count; i++ ) {
+            rgb.r = rand() % 256;
+            rgb.g = rand() % 256;
+            rgb.b = rand() % 256;
+            set_last_color(dev, rgb, ledn);
+            if( dev ) {
+                rgb_t c = rgb;
+                blink1_adjustBrightness( bright, &c.r, &c.g, &c.b);
+                blink1_fadeToRGBN( dev, millis/2, c.r,c.g,c.b, ledn );
                 blink1_sleep( millis/2 ); // fixme
             }
-            cache_return(dev);
         }
+        if( dev ) { cache_return(dev); }
         else { sprintf(status+strlen(status), ": no blink1 found"); }
     }
 
@@ -642,10 +882,11 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         mg_printf(c, "HTTP/1.1 %d OK\r\n", resp_code);
         mg_printf(c, "Content-type: application/json\r\n");
         mg_printf(c, "X-Content-Type-Options: nosniff\r\n");
+        mg_printf(c, "%s", cors_headers);
         mg_printf(c, "Transfer-Encoding: chunked\r\n\r\n");
         
         char* json_string = json_serialize_to_string_pretty(json_root_val);
-        mg_http_printf_chunk(c, json_string);
+        mg_http_printf_chunk(c, "%s", json_string);
 
         json_free_serialized_string(json_string);
         json_value_free(json_root_val);
@@ -808,6 +1049,8 @@ int main(int argc, char *argv[]) {
 
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
+
+    json_set_float_serialization_format("%.10g");  // so 2.7 isn't 2.7000000000000002
 
     mg_mgr_init(&mgr);
 
