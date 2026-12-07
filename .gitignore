@@ -20,6 +20,7 @@ Desktop.ini
 *.so
 *.dylib
 *.dll
+.cache
 
 # misc
 *.pro
@@ -34,7 +35,8 @@ Desktop.ini
 tests/test-blink1-lib
 blink1-tool
 blink1-tiny-server
-blink1-control-tool
+blink1control-tool/blink1control-tool
+blink1control-tool.dSYM
 blink1-tiny-server-html.c
 curl-7.78.0
 builds
