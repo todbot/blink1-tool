@@ -77,9 +77,10 @@ jobs:
           endpoint: https://wus2.codesigning.azure.net/
           trusted-signing-account-name: thingm-signing
           certificate-profile-name: ThingMProfile
-          files-folder: .
-          files-folder-filter: exe
-          files-folder-recurse: false
+          files: |-
+            ${{ github.workspace }}\blink1-tool.exe
+            ${{ github.workspace }}\blink1-tiny-server.exe
+            ${{ github.workspace }}\blink1control-tool\blink1control-tool.exe
 
       - name: Package blink1-tool
         shell: bash
