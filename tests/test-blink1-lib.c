@@ -129,6 +129,30 @@ static void test_parsecolor_formats(void)
     CHECK_RGB("parsecolor empty string is black",   c, 0,0,0);
 }
 
+static void test_parsecolor_names(void)
+{
+    rgb_t c;
+
+    char s_orange[] = "orange";
+    CHECK("parsecolor orange returns 0",            parsecolor(&c, s_orange) == 0);
+    CHECK_RGB("parsecolor orange",                  c, 0xff,0xa5,0x00);
+    char s_red[] = "Red";
+    CHECK("parsecolor Red returns 0",               parsecolor(&c, s_red) == 0);
+    CHECK_RGB("parsecolor Red",                     c, 255,0,0);
+    char s_short[] = "#abc";
+    CHECK("parsecolor #abc returns 0",              parsecolor(&c, s_short) == 0);
+    CHECK_RGB("parsecolor #abc",                    c, 0xaa,0xbb,0xcc);
+
+    char good[][16] = {"#ff00ff", "FF00FF", "0xff00ff", "255,0,255", "0xff,0x00,0xff"};
+    for( size_t i=0; i < sizeof(good)/sizeof(good[0]); i++ ) {
+        CHECK(good[i], parsecolor(&c, good[i]) == 0);
+    }
+    char bad[][16] = {"", "garbage", "#ff00f", "#gg0000", "zzzzzz", "rgb(1,2,3)", "#"};
+    for( size_t i=0; i < sizeof(bad)/sizeof(bad[0]); i++ ) {
+        CHECK(bad[i], parsecolor(&c, bad[i]) == -1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // hexread
 // ---------------------------------------------------------------------------
@@ -351,6 +375,11 @@ static void test_parsePattern_colors(void)
     CHECK("pattern time 10 → 10000ms",       p[1].millis == 10000);
     CHECK("pattern time 65.5 → 65500ms",     p[2].millis == 65500);
 
+    char s_bigtimes[] = "1,#000000,120,0,#000000,-1,0";
+    n = parsePattern(s_bigtimes, &repeats, p);
+    CHECK("pattern time 120 capped",         n == 2 && p[0].millis == 65535);
+    CHECK("pattern time -1 → 0ms",           p[1].millis == 0);
+
     // every centisecond time must survive atof()*1000 truncation
     int bad_times = 0;
     for( int cs=0; cs <= 6553; cs++ ) {
@@ -495,6 +524,7 @@ int main(void)
 
     test_parsecolor();
     test_parsecolor_formats();
+    test_parsecolor_names();
     test_hexread();
     test_adjustBrightness();
     test_degamma();

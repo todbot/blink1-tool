@@ -24,6 +24,7 @@
 #endif
 
 #include "blink1-lib.h"
+#include "blink1-lib-colors.h"
 
 int msg_quiet = 0;
 
@@ -825,27 +826,49 @@ void remove_whitespace(char *str)
  * Parse an RGB color from a string in one of the forms:
  * - "#ff00ff"
  * - "FF00FF"
- # - 0xFF00FF
+ * - "#f0f"
+ * - 0xFF00FF
  * - "255,0,255"
  * - "0xff,0x00,0xff"
+ * - "magenta"
  * All not case-sensitive
+ * Returns 0, or -1 if badly-formatted color
  */
-void parsecolor(rgb_t* color, char* colorstr)
+int parsecolor(rgb_t* color, char* colorstr)
 {
+    const char* hexdigits = "0123456789abcdefABCDEF";
+    const char* listchars = "0123456789abcdefABCDEFxX, ";
+    uint32_t colorint;
+
+    for( size_t i=0; i < sizeof(blink1_colors)/sizeof(blink1_colors[0]); i++ ) {
+        if( strcasecmp(colorstr, blink1_colors[i].name) == 0 ) {
+            colorint = blink1_colors[i].rgb;
+            color->r = (colorint >> 16) & 0xff;
+            color->g = (colorint >>  8) & 0xff;
+            color->b = (colorint >>  0) & 0xff;
+            return 0;
+        }
+    }
     // parse #0xff00ff by first remove first two chars
     if(strlen(colorstr) == 8 && colorstr[0]=='0' && tolower(colorstr[1])=='x') {
         colorstr +=2;
     }
     // parse hex color code like "#FF00FF" or "FF00FF", case-insensitive
     if( strchr(colorstr,',')==NULL && (colorstr[0] == '#' || strlen(colorstr)==6) ) {
-        colorstr = (colorstr[0] == '#') ? colorstr+1 : colorstr;
-        uint32_t colorint = strtol(colorstr, NULL, 16);
+        char* hexstr = (colorstr[0] == '#') ? colorstr+1 : colorstr;
+        size_t len = strlen(hexstr);
+        colorint = strtol(hexstr, NULL, 16);
+        if( len == 3 ) {  // "f0f" -> "ff00ff"
+            colorint = ((colorint & 0xf00) << 8 | (colorint & 0xf0) << 4 | (colorint & 0xf)) * 0x11;
+        }
         color->r = (colorint >> 16) & 0xff;
         color->g = (colorint >>  8) & 0xff;
         color->b = (colorint >>  0) & 0xff;
-    } else { // else it's a list like "0xff,0x00,0xff" or "255,0,255"
-        hexread((uint8_t*)color, colorstr, 3);  // FIXME: hardcoded size
+        return ((len == 3 || len == 6) && strspn(hexstr, hexdigits) == len) ? 0 : -1;
     }
+    // else it's a list like "0xff,0x00,0xff" or "255,0,255"
+    hexread((uint8_t*)color, colorstr, 3);  // FIXME: hardcoded size
+    return (strchr(colorstr,',') && strspn(colorstr, listchars) == strlen(colorstr)) ? 0 : -1;
 }
 
 /**
@@ -880,7 +903,10 @@ int parsePattern(char* pattstr, int* repeats, patternline_t* pattern)
         if( s == NULL ) {
             msg("bad pattern on line %d: no time\n", i);  return -1;
         }
-        pattern[i].millis = atof(s) * 1000 + 0.5;  // round, "2.01" is 2009.999...
+        double millis = atof(s) * 1000 + 0.5;  // round, "2.01" is 2009.999...
+        if( !(millis > 0) ) { millis = 0; }
+        if( millis > 65535 ) { millis = 65535; }
+        pattern[i].millis = millis;
 
         s = strtok(NULL, ",");
         if( s == NULL ) {

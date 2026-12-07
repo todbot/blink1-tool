@@ -546,11 +546,14 @@ void hsbtorgb( rgb_t* rgb, uint8_t* hsb );
  * Parse an RGB color from a string in one of the forms:
  * - "#ff00ff"
  * - "FF00FF"
+ * - "#f0f"
  * - "255,0,255"
  * - "0xff,0x00,0xff"
+ * - "magenta"
  * All not case-sensitive
+ * Returns 0, or -1 if badly-formatted color
  */
-void parsecolor(rgb_t* color, char* colorstr);
+int parsecolor(rgb_t* color, char* colorstr);
 
 /**
  * Parse pattern into an array of patternlines
