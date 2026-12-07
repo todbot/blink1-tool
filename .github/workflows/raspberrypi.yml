@@ -20,7 +20,7 @@ jobs:
     # TODO: back to ubuntu-latest once pguyot/arm-runner-action#144 lands
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           path: blink1-tool
       - name: Get git tags
