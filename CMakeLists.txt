@@ -198,7 +198,6 @@ target_include_directories(blink1-tiny-server PRIVATE
 )
 
 target_compile_definitions(blink1-tiny-server PRIVATE
-    MG_ENABLE_PACKED_FS=1
     BLINK1_VERSION="${BLINK1_VERSION}"
 )
 

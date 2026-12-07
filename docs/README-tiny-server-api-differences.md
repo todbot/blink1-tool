@@ -23,7 +23,7 @@ For each difference:
 ## Already known
 
 - tiny doesn't have meta-patterns, like `~blink:red-3`.
-  Fix: Medium, but needs #15 first
+  Fix: Medium
 - tiny doesn't have `/blink1/pattern/queue`.
   Fix: Easy. node's is always empty when run from its `cli.js`, so tiny could
   just return an empty list
@@ -111,15 +111,12 @@ For each difference:
     - node: only stops `x`
     - Breaks: sometimes. Fix: Medium
 
-15. URLs with `~` in them.
+15. **FIXED** URLs with `~` in them.
     - tiny: everything from the `~` on is ignored, because of a bug in Mongoose
-      before 7.19 (tiny uses 7.12)
+      before 7.19
     - node: works
     - Breaks: yes, and it stops meta-patterns from working
-    - Fix, without changing Mongoose's source:
-      - Easy: have tiny find the real end of the query string, as Mongoose keeps
-        the whole request
-      - Medium: update Mongoose to 7.19 or newer
+    - Fix: Medium, update Mongoose
 
 
 ## Might break programs

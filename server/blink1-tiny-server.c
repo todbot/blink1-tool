@@ -34,6 +34,10 @@
 #include "mongoose.h"  // HTTP server
 #include "parson.h"    // JSON build and parse
 
+#ifdef _WIN32
+#undef snprintf  // Mongoose makes it _snprintf, which may not NUL-terminate
+#endif
+
 #include "blink1-lib.h"
 #include "blink1-lib-patterns.h"
 
@@ -208,7 +212,7 @@ void cache_flush(int idle_threshold_millis)
     int64_t deadline = mg_millis() - idle_threshold_millis;
     int count = blink1_getCachedCount();
     for( int i=0; i< count; i++ ) {
-        if( cache_infos[i].dev && cache_infos[i].atime < deadline ) {
+        if( cache_infos[i].dev && cache_infos[i].atime <= deadline ) {
             // printf("DEBUG cache_flush: id=%d handle=%p atime=%lld\n", i, cache_infos[i].dev, cache_infos[i].atime);
             blink1_close(cache_infos[i].dev);
             cache_infos[i].dev = NULL;
@@ -437,7 +441,7 @@ static void log_access(struct mg_connection *c, char* uri_str, int resp_code) {
     char date_str[100];
     strftime(date_str, sizeof(date_str), "%d/%b/%Y:%H:%M:%S %z", localtime(&rawtime));
     char ip_str[20];
-    mg_snprintf(ip_str, 20, "%d.%d.%d.%d", c->rem.ip[0],c->rem.ip[1],c->rem.ip[2],c->rem.ip[3] );
+    mg_snprintf(ip_str, 20, "%d.%d.%d.%d", c->rem.addr.ip[0],c->rem.addr.ip[1],c->rem.addr.ip[2],c->rem.addr.ip[3] );
     printf("%s - [%s] \"%s %s HTTP/1.1\" %d %d\n", ip_str, date_str, "GET", uri_str, resp_code, 0 ); // can't get response length I guess
 }
 
@@ -450,7 +454,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
 
     struct mg_http_message *hm = (struct mg_http_message *) ev_data;
 
-    if( mg_vcmp(&hm->method, "OPTIONS") == 0 ) {  // CORS preflight
+    if( mg_strcmp(hm->method, mg_str("OPTIONS")) == 0 ) {  // CORS preflight
         mg_http_reply(c, 200, cors_headers, "");
         return;
     }
@@ -474,10 +478,10 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
     JSON_Value *json_root_val = json_value_init_object();
     JSON_Object *json_root_obj = json_value_get_object(json_root_val);
 
-    struct mg_str* uri = &hm->uri;
+    struct mg_str uri = hm->uri;
     struct mg_str* querystr = &hm->query;
 
-    mg_snprintf(uri_str, sizeof(uri_str), "%.*s", (int)uri->len, uri->ptr); // uri->ptr isn't NUL-terminated
+    mg_snprintf(uri_str, sizeof(uri_str), "%.*s", (int)uri.len, uri.buf); // uri.buf isn't NUL-terminated
 
     // handle parsing all possible query args
     if( mg_http_get_var(querystr, "millis", tmpstr, sizeof(tmpstr)) > 0 ) {
@@ -536,14 +540,14 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
     }
     
     // handle URI endpoints
-    if( mg_vcmp( uri, "/blink1") == 0 ||
-             mg_vcmp( uri, "/blink1/") == 0 ||
-             mg_vcmp( uri, "/blink1/id") == 0 ||
-             mg_vcmp( uri, "/blink1/id/") == 0 ||
-             mg_vcmp( uri, "/blink1/list") == 0 ||
-             mg_vcmp( uri, "/blink1/list/") == 0 ||
-             mg_vcmp( uri, "/blink1/enumerate") == 0 ) {
-        bool is_enumerate = (mg_vcmp(uri, "/blink1/enumerate") == 0);
+    if( mg_strcmp(uri, mg_str("/blink1")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/id")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/id/")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/list")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/list/")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/enumerate")) == 0 ) {
+        bool is_enumerate = (mg_strcmp(uri, mg_str("/blink1/enumerate")) == 0);
         sprintf(status, "blink1 %s", is_enumerate ? "enumerate":"id");
         cache_flush(0);
         blink1_enumerate();
@@ -556,8 +560,8 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
             json_object_set_string(json_root_obj, "blink1_id", tmpstr);
         }
 
-        if( mg_vcmp( uri, "/blink1") == 0 ||
-            mg_vcmp( uri, "/blink1/") == 0 ) {  // these also return current color
+        if( mg_strcmp(uri, mg_str("/blink1")) == 0 ||
+            mg_strcmp(uri, mg_str("/blink1/")) == 0 ) {  // these also return current color
             uint16_t msecs = 0;
             blink1_device* dev = cache_getDeviceById(id);
             if( dev ) {
@@ -569,8 +573,8 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
             }
         }
     }
-    else if( mg_vcmp( uri, "/blink1/lastColor") == 0 ||
-             mg_vcmp( uri, "/blink1/lastcolor") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/lastColor")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/lastcolor")) == 0 ) {
         sprintf(status, "success");
         
         uint16_t msecs = 0;
@@ -591,55 +595,55 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         json_object_set_number(json_root_obj, "lastLedn", ledn);
         json_object_set_string(json_root_obj, "cmd", "lastColor");
     }
-    else if( mg_vcmp( uri, "/blink1/off") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/off")) == 0 ) {
         sprintf(status, "blink1 off");
         rgb.r = 0; rgb.g = 0; rgb.b = 0;
         stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
-    else if( mg_vcmp( uri, "/blink1/on") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/on")) == 0 ) {
         sprintf(status, "blink1 on");
         rgb.r = 255; rgb.g = 255; rgb.b = 255;
         stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
-    else if( mg_vcmp( uri, "/blink1/red") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/red")) == 0 ) {
         sprintf(status, "blink1 red");
         rgb.r = 255; rgb.g = 0; rgb.b = 0;
         stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
-    else if( mg_vcmp( uri, "/blink1/green") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/green")) == 0 ) {
         sprintf(status, "blink1 green");
         rgb.r = 0; rgb.g = 255; rgb.b = 0;
         stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
-    else if( mg_vcmp( uri, "/blink1/blue") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/blue")) == 0 ) {
         sprintf(status, "blink1 blue");
         rgb.r = 0; rgb.g = 0; rgb.b = 255;
         stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
-    else if( mg_vcmp( uri, "/blink1/cyan") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/cyan")) == 0 ) {
         sprintf(status, "blink1 cyan");
         rgb.r = 0; rgb.g = 255; rgb.b = 255;
         stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
-    else if( mg_vcmp( uri, "/blink1/yellow") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/yellow")) == 0 ) {
         sprintf(status, "blink1 yellow");
         rgb.r = 255; rgb.g = 255; rgb.b = 0;
         stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
-    else if( mg_vcmp( uri, "/blink1/magenta") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/magenta")) == 0 ) {
         sprintf(status, "blink1 magenta");
         rgb.r = 255; rgb.g = 0; rgb.b = 255;
         stop_all_patterns();
         blink1_do_color(rgb, millis, id, ledn, bright, status);
     }
-    else if( mg_vcmp( uri, "/blink1/fadeToRGB") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/fadeToRGB")) == 0 ) {
         sprintf(status, "blink1 fadeToRGB");
         if( millis==0 ) { millis = default_fade_millis; }
         if( !rgb_ok ) {
@@ -656,7 +660,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         json_object_set_number(json_root_obj, "lastLedn", ledn);
         json_object_set_string(json_root_obj, "cmd", "fadeToRGB");
     }
-    else if( mg_vcmp(uri, "/blink1/blink") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/blink")) == 0 ) {
         sprintf(status, "blink1 blink");
         if( rgb.r==0 && rgb.g==0 && rgb.b==0 ) { rgb.r=255; rgb.g=255; rgb.b=255; }
         if( count==0 ) { count = 3; }
@@ -686,10 +690,10 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         else { sprintf(status+strlen(status), ": no blink1 found"); }
     }
 
-    else if( mg_vcmp(uri, "/blink1/pattern") == 0 ||
-             mg_vcmp(uri, "/blink1/patterns") == 0 ||
-             mg_vcmp(uri, "/blink1/pattern/") == 0 ||
-             mg_vcmp(uri, "/blink1/patterns/") == 0 ) {       
+    else if( mg_strcmp(uri, mg_str("/blink1/pattern")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/patterns")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/pattern/")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/patterns/")) == 0 ) {       
         sprintf(status, "pattern results");
 
         // newest first, then built-in ones
@@ -711,12 +715,12 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
 
         json_object_set_value(json_root_obj, "patterns", array_val);
     }
-    else if( mg_vcmp(uri, "/blink1/pattern/dump") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/pattern/dump")) == 0 ) {
         sprintf(status, "blink1 patterns dump");
         json_object_set_value(json_root_obj, "pattern_dump", json_value_deep_copy(json_patterns_obj_val));
     }
     // add a pattern to the server's in-memory pattern list
-    else if( mg_vcmp(uri, "/blink1/pattern/add") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/pattern/add")) == 0 ) {
         if( pnamestr[0] != 0 && pattstr[0] != 0 ) {
             // add entry to the global patterns list
             json_object_set_string(json_patterns_obj, pnamestr, pattstr);            
@@ -730,7 +734,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                     "must specify 'name' and 'pattern' string");
         }        
     }
-    else if( mg_vcmp(uri, "/blink1/pattern/del") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/pattern/del")) == 0 ) {
         const char* name = find_pattern(pnamestr);
         if( pnamestr[0] == 0 ) {
             sprintf(status, "must specify 'name' or 'id'");
@@ -748,7 +752,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
     // play a pattern on the blink1, from blink(1)'s RAM buffer
     // note: this behavior is different than Blink1Control, where the
     // app is playing the pattern, leaving the blink(1)'s RAM pattern alone
-    else if( mg_vcmp(uri, "/blink1/pattern/play") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/pattern/play")) == 0 ) {
         const char* name = NULL;
         // 'pname' specified, so use that instead of 'pattern'
         if( pnamestr[0] != 0 ) {
@@ -800,14 +804,14 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         }
     }
     // since patterns play on the blink1, just stop any pattern playing
-    else if( mg_vcmp(uri, "/blink1/pattern/stop") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/pattern/stop")) == 0 ) {
         snprintf(status, sizeof(status), "pattern stop: stopping %s",
                  pnamestr[0] ? pnamestr : "all patterns");
         bool found = id_given ? stop_pattern(id) : stop_all_patterns();
         if( !found ) { sprintf(status, "pattern stop: no blink1 found"); }
     }
     // like "/blink1/blink" but does it on the server
-    else if( mg_vcmp( uri, "/blink1/blinkserver") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/blinkserver")) == 0 ) {
         sprintf(status, "blink1 blinkserver");
         //if( r==0 && g==0 && b==0 ) { r = 255; g = 255; b = 255; }
         if( millis==0 ) { millis = 200; }
@@ -829,9 +833,9 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         else { sprintf(status+strlen(status), ": no blink1 found"); }
     }
     //else if( mg_http_match_uri(hm, "/blink1/servertickle/*")) { 
-    else if( mg_vcmp( uri, "/blink1/servertickle/on") == 0 ||
-             mg_vcmp( uri, "/blink1/servertickle/off") == 0 ) {
-        bool st_on = (mg_vcmp(uri, "/blink1/servertickle/on") == 0);
+    else if( mg_strcmp(uri, mg_str("/blink1/servertickle/on")) == 0 ||
+             mg_strcmp(uri, mg_str("/blink1/servertickle/off")) == 0 ) {
+        bool st_on = (mg_strcmp(uri, mg_str("/blink1/servertickle/on")) == 0);
         if( millis==0 ) { millis = 2000; }
         sprintf(status, "blink1 servertickle %s", st_on? "on":"off");
         uint8_t start_pos = 0;
@@ -845,7 +849,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
         else { sprintf(status+strlen(status), ": no blink1 found"); }
         json_object_set_string(json_root_obj, "on", st_on? "1":"0");
     }
-    else if( mg_vcmp( uri, "/blink1/random") == 0 ) {
+    else if( mg_strcmp(uri, mg_str("/blink1/random")) == 0 ) {
         sprintf(status, "blink1 random");
         if( count==0 ) { count = 1; }
         if( millis==0 ) { millis = 200; }
@@ -896,7 +900,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
     else {
         json_value_free(json_root_val);
         if( show_html ) {
-            if( mg_vcmp( uri, "/") == 0 ) {
+            if( mg_strcmp(uri, mg_str("/")) == 0 ) {
                 resp_code = 302;
                 mg_http_reply(c, resp_code, "Location: /index.html\r\n", "");
             }
@@ -908,7 +912,7 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data)
                 mg_http_serve_dir(c, ev_data, &opts);
             }
         }
-        else if ( mg_vcmp( uri, "/") == 0 ) { // non-html request for homepage
+        else if ( mg_strcmp(uri, mg_str("/")) == 0 ) { // non-html request for homepage
             resp_code = 200;
             mg_http_reply(c, resp_code, "",
                           "Welcome to %s api server. All endpoints start with '/blink1'.\r\n",
@@ -1052,6 +1056,8 @@ int main(int argc, char *argv[]) {
 
     json_set_float_serialization_format("%.10g");  // so 2.7 isn't 2.7000000000000002
 
+    mg_log_set(MG_LL_INFO);  // default logs every request
+    mg_mem_files = mg_packed_files;  // html help
     mg_mgr_init(&mgr);
 
     if ((c = mg_http_listen(&mgr, http_listen_url, ev_handler, &mgr)) == NULL) {

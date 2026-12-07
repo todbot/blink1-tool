@@ -489,6 +489,12 @@ def test_cors():
     urllib.request.urlopen(req).close()
     assert_json_field(http_get_json("/blink1/lastColor"), ["lastColor"], "#ff0000")
 
+@test
+def test_tilde_in_url():
+    js = http_get_json("/blink1/pattern/play?pname=~blink:red-3&millis=5")
+    assert_json_field(js, ["pname"], "~blink:red-3")
+    assert_json_field(js, ["millis"], 5)
+
 #
 # --- Main runner -------------------------------------------------------------
 #
