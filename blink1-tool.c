@@ -1014,7 +1014,7 @@ int main(int argc, char** argv)
       }
       else {
           uint8_t noteid = arg;
-          uint8_t notebuf[blink1_note_size];
+          uint8_t notebuf[blink1_note_size+1] = {0}; // +1: notes aren't NUL-terminated
           uint8_t* notebufp = notebuf; // why do I need to do this?
 
           blink1_readNote( dev, noteid, &notebufp);
@@ -1027,7 +1027,7 @@ int main(int argc, char** argv)
           msg(" cannot use --readnote on mk2 or mk1 devices\n");
       }
       else {
-          uint8_t notebuf[blink1_note_size];
+          uint8_t notebuf[blink1_note_size+1] = {0}; // +1: notes aren't NUL-terminated
           uint8_t* notebufp = notebuf; // why do I need to do this?
           for( int i=0; i<10; i++) {
               blink1_readNote( dev, i, &notebufp);

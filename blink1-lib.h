@@ -376,7 +376,7 @@ int blink1_testtest(blink1_device *dev, uint8_t reportid);
 // reads from notebuf
 int blink1_writeNote( blink1_device* dev, uint8_t noteid, const uint8_t* notebuf);
 
-// writes into notebuf
+// writes blink1_note_size bytes into notebuf, not NUL-terminated
 int blink1_readNote( blink1_device* dev, uint8_t noteid, uint8_t** notebuf);
 
 
